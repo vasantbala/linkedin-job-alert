@@ -1,10 +1,16 @@
-import asyncio
 from dataclasses import asdict
-from typing import List, Optional
+from datetime import datetime
+from typing import Callable, List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, status
+from pydantic import BaseModel
 
-from app.agent.linkedin_agent import LinkedInAgent
+from app.agent.linkedin_agent import (
+    AgentBusy,
+    ChallengeDetected,
+    LinkedInAgent,
+    parse_job_id_input,
+)
 from app.db.database import Database
 from app.models.config import (
     SearchProfile,
@@ -15,6 +21,10 @@ from app.models.config import (
 )
 from app.models.job import JobListing, JobUpdateRequest, UserJobState, VisaStatus
 from app.settings import settings
+
+
+class AnalyzeJobRequest(BaseModel):
+    url: str  # LinkedIn job link (any layout) or a bare job id
 
 
 def verify_api_key(x_api_key: Optional[str] = Header(default=None)) -> None:
@@ -29,6 +39,7 @@ def create_router(
     db: Database,
     agent: LinkedInAgent,
     on_config_updated=None,
+    next_run_provider: Optional[Callable[[], Optional[datetime]]] = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api", dependencies=[Depends(verify_api_key)])
 
@@ -57,6 +68,26 @@ def create_router(
             limit=limit,
             offset=offset,
         )
+
+    @router.post("/jobs/analyze", response_model=JobListing)
+    async def analyze_job(payload: AnalyzeJobRequest):
+        """Classify one job on demand from a LinkedIn link or job id."""
+        job_id = parse_job_id_input(payload.url)
+        if not job_id:
+            raise HTTPException(
+                status_code=422,
+                detail="Could not find a LinkedIn job id in that link. "
+                "Use a link like https://www.linkedin.com/jobs/view/1234567890/",
+            )
+        try:
+            return await agent.analyze_job(job_id)
+        except AgentBusy as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+        except ChallengeDetected as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"LinkedIn needs verification: {exc}. Sign in via noVNC, then resume.",
+            )
 
     @router.get("/jobs/{job_id}", response_model=JobListing)
     def get_job(job_id: str):
@@ -144,8 +175,12 @@ def create_router(
 
     @router.get("/agent/status")
     def agent_status():
+        next_run = next_run_provider() if next_run_provider else None
         return {
             "is_scanning": agent.is_scanning,
+            "activity": agent.activity,
+            "next_run_at": next_run.isoformat() if next_run else None,
+            "scan_interval_minutes": db.get_system_config().scan_interval_minutes,
             "session": db.get_session_state(),
         }
 
@@ -156,7 +191,10 @@ def create_router(
             return asdict(summary)
         if agent.is_scanning:
             return {"started": False, "message": "Scan already in progress"}
-        background_tasks.add_task(asyncio.create_task, agent.run_scan())
+        # Pass the coroutine function itself: Starlette awaits async callables on the
+        # event loop after the response is sent (sync callables go to a threadpool,
+        # where asyncio.create_task fails with "no running event loop").
+        background_tasks.add_task(agent.run_scan)
         return {"started": True, "message": "LinkedIn job scan started in background"}
 
     return router

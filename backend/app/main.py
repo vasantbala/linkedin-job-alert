@@ -36,7 +36,14 @@ def create_app(db_path: Path = None, enable_scheduler: bool = True) -> FastAPI:
         if scheduler:
             scheduler.reschedule(cfg.scan_interval_minutes)
 
-    app.include_router(create_router(db=db, agent=agent, on_config_updated=on_config_updated))
+    app.include_router(
+        create_router(
+            db=db,
+            agent=agent,
+            on_config_updated=on_config_updated,
+            next_run_provider=scheduler.next_run_time if scheduler else None,
+        )
+    )
 
     @app.get("/health")
     def health():

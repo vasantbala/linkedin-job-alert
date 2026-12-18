@@ -18,10 +18,50 @@
       <div class="flex items-center gap-2">
         <button @click="tab='jobs'" :class="tab==='jobs' ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300'" class="px-3 py-1.5 rounded-lg text-sm font-medium">Jobs</button>
         <button @click="tab='config'" :class="tab==='config' ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300'" class="px-3 py-1.5 rounded-lg text-sm font-medium">Config & Profiles</button>
-        <button @click="triggerScan()" :disabled="scanning" class="px-3 py-1.5 rounded-lg text-sm font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50">
-          <span x-text="scanning ? 'Scanning...' : 'Scan Now'"></span>
+        <button @click="triggerScan()" :disabled="agentBusy || startingScan" class="px-3 py-1.5 rounded-lg text-sm font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed">
+          <span x-text="agent.is_scanning ? 'Scanning…' : (startingScan ? 'Starting…' : 'Scan Now')"></span>
         </button>
       </div>
+    </div>
+
+    <!-- Scanner Status Bar -->
+    <div x-show="!needsAuth" class="rounded-xl px-4 py-3 mb-6 flex flex-wrap items-center justify-between gap-3 text-sm border"
+      :class="agentBusy ? 'bg-emerald-950/50 border-emerald-500/40' : 'bg-slate-900 border-slate-800'">
+      <div class="flex items-center gap-3">
+        <span class="relative flex h-3 w-3">
+          <span x-show="agentBusy" class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+          <span class="relative inline-flex rounded-full h-3 w-3" :class="agentBusy ? 'bg-emerald-400' : 'bg-slate-600'"></span>
+        </span>
+        <div>
+          <!-- Busy: scan -->
+          <template x-if="agent.activity && agent.activity.kind === 'scan'">
+            <div>
+              <p class="font-semibold text-emerald-300">Scan in progress</p>
+              <p class="text-slate-300 text-xs mt-0.5" x-text="scanProgressText()"></p>
+            </div>
+          </template>
+          <!-- Busy: single job check -->
+          <template x-if="agent.activity && agent.activity.kind === 'job_check'">
+            <div>
+              <p class="font-semibold text-emerald-300">Checking a job</p>
+              <p class="text-slate-300 text-xs mt-0.5" x-text="'Job ' + agent.activity.current_job + ' · started ' + fmtTime(agent.activity.started_at)"></p>
+            </div>
+          </template>
+          <!-- Idle -->
+          <template x-if="!agentBusy">
+            <div>
+              <p class="font-semibold text-slate-200">Scanner idle</p>
+              <p class="text-slate-400 text-xs mt-0.5">
+                <span x-text="'Last scan: ' + (session.last_successful_scan_at ? fmtDateTime(session.last_successful_scan_at) + ' (' + fmtRelative(session.last_successful_scan_at) + ')' : 'never')"></span>
+                <span class="mx-1">·</span>
+                <span x-text="agent.next_run_at ? 'Next scan: ' + fmtDateTime(agent.next_run_at) + ' (' + fmtRelative(agent.next_run_at) + ')' : 'Automatic scans are off'"></span>
+                <span x-show="agent.scan_interval_minutes" x-text="' · every ' + fmtInterval(agent.scan_interval_minutes)"></span>
+              </p>
+            </div>
+          </template>
+        </div>
+      </div>
+      <button x-show="agentBusy" @click="window.open(config.novnc_url, '_blank')" class="bg-slate-800 hover:bg-slate-700 text-emerald-300 px-3 py-1.5 rounded-lg text-xs font-medium">Watch live in noVNC ↗</button>
     </div>
 
     <!-- API Key Prompt if needed -->
@@ -47,6 +87,46 @@
 
     <!-- JOBS TAB -->
     <div x-show="tab==='jobs'">
+      <!-- Check a single job -->
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 mb-6">
+        <h2 class="text-sm font-semibold text-slate-200 mb-2">Check a specific job</h2>
+        <form @submit.prevent="analyzeJob()" class="flex flex-wrap gap-2">
+          <input type="text" x-model="adhocUrl" placeholder="Paste a LinkedIn job link, e.g. https://www.linkedin.com/jobs/view/4503477744/"
+            class="flex-1 min-w-[16rem] bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-sm" />
+          <button type="submit" :disabled="analyzing || agentBusy || !adhocUrl.trim()"
+            class="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed px-4 py-1.5 rounded-lg text-sm font-medium">
+            <span x-text="analyzing ? 'Checking… (~20s)' : 'Check job'"></span>
+          </button>
+        </form>
+        <p x-show="agentBusy && !analyzing" class="text-xs text-slate-400 mt-2">The browser is busy with a scan. You can check a job once it finishes.</p>
+        <p x-show="adhocError" class="text-xs text-rose-300 mt-2" x-text="adhocError"></p>
+        <template x-if="adhocResult">
+          <div class="mt-3 border rounded-lg p-3"
+            :class="{
+              'border-emerald-500/40 bg-emerald-500/5': adhocResult.visa_classification.status==='GREEN',
+              'border-amber-500/40 bg-amber-500/5': adhocResult.visa_classification.status==='AMBER',
+              'border-rose-500/40 bg-rose-500/5': adhocResult.visa_classification.status==='RED',
+              'border-slate-700': adhocResult.visa_classification.status==='CLASSIFICATION_PENDING'
+            }">
+            <div class="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <div class="flex items-center gap-2">
+                  <span class="px-2 py-0.5 rounded text-xs font-bold" :class="statusBadge(adhocResult.visa_classification.status)" x-text="adhocResult.visa_classification.status"></span>
+                  <span class="font-semibold text-white" x-text="adhocResult.title"></span>
+                </div>
+                <p class="text-xs text-slate-400 mt-0.5" x-text="adhocResult.company + ' • ' + adhocResult.location"></p>
+              </div>
+              <a :href="adhocResult.job_url" target="_blank" class="text-indigo-300 text-xs hover:underline">Open in LinkedIn ↗</a>
+            </div>
+            <p class="text-sm text-slate-300 mt-2" x-text="adhocResult.visa_classification.reason"></p>
+            <template x-if="adhocResult.visa_classification.evidence_quote">
+              <blockquote class="mt-2 border-l-2 border-indigo-500 pl-3 text-xs italic text-slate-400" x-text="'“' + adhocResult.visa_classification.evidence_quote + '”'"></blockquote>
+            </template>
+            <p class="text-xs text-slate-500 mt-2">Saved to your job list.</p>
+          </div>
+        </template>
+      </div>
+
       <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
         <div class="flex gap-2">
           <template x-for="f in ['ALL','GREEN','AMBER','RED']" :key="f">
@@ -64,17 +144,13 @@
             <div class="flex flex-wrap items-start justify-between gap-2">
               <div>
                 <div class="flex items-center gap-2">
-                  <span class="px-2 py-0.5 rounded text-xs font-bold"
-                    :class="{
-                      'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40': job.visa_classification.status==='GREEN',
-                      'bg-amber-500/20 text-amber-300 border border-amber-500/40': job.visa_classification.status==='AMBER',
-                      'bg-rose-500/20 text-rose-300 border border-rose-500/40': job.visa_classification.status==='RED',
-                      'bg-slate-700 text-slate-300': job.visa_classification.status==='CLASSIFICATION_PENDING'
-                    }"
+                  <span class="px-2 py-0.5 rounded text-xs font-bold" :class="statusBadge(job.visa_classification.status)"
                     x-text="job.visa_classification.status"></span>
                   <h2 class="text-lg font-semibold text-white" x-text="job.title"></h2>
+                  <span x-show="job.search_profile_id === null" class="px-2 py-0.5 rounded text-[10px] font-semibold bg-indigo-500/20 text-indigo-300 border border-indigo-500/40">CHECKED MANUALLY</span>
                 </div>
                 <p class="text-sm text-slate-400 mt-0.5" x-text="job.company + ' • ' + job.location"></p>
+                <p class="text-xs text-slate-500 mt-0.5" x-text="'Found ' + fmtRelative(job.discovered_at)"></p>
               </div>
               <a :href="job.job_url" target="_blank" class="bg-slate-800 hover:bg-slate-700 text-indigo-300 px-3 py-1.5 rounded-lg text-xs font-medium">Open in LinkedIn ↗</a>
             </div>
@@ -150,7 +226,16 @@
         session: { status: 'ACTIVE', message: '' },
         filterStatus: 'ALL',
         searchQuery: '',
-        scanning: false,
+        agent: { is_scanning: false, activity: null, next_run_at: null, scan_interval_minutes: null },
+        startingScan: false,
+        pollTimer: null,
+        tick: 0,  // bumped every few seconds so relative times ("in 2h 5m") stay fresh
+        adhocUrl: '',
+        analyzing: false,
+        adhocResult: null,
+        adhocError: '',
+
+        get agentBusy() { return !!this.agent.activity || this.agent.is_scanning; },
         newProfile: { name: '', keywords: '', location: 'Dallas, Texas, United States', work_modes: ['onsite','hybrid','remote'], experience_levels: ['associate','mid_senior'], posted_within_hours: 24, enabled: true },
 
         async api(path, opts = {}) {
@@ -160,11 +245,87 @@
           });
           if (res.status === 401) { this.needsAuth = true; throw new Error('Unauthorized'); }
           this.needsAuth = false;
-          return res.json();
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            const detail = typeof data.detail === 'string' ? data.detail : `Request failed (${res.status})`;
+            throw new Error(detail);
+          }
+          return data;
         },
 
         async init() {
-          await Promise.all([this.loadJobs(), this.loadSession(), this.loadConfig(), this.loadProfiles()]).catch(() => {});
+          await Promise.all([this.loadJobs(), this.loadSession(), this.loadConfig(), this.loadProfiles(), this.loadAgentStatus()]).catch(() => {});
+          this.schedulePoll();
+          if (!this._ticker) this._ticker = setInterval(() => { this.tick++; }, 15000);
+        },
+
+        // Poll fast while the scanner is busy, slowly while idle.
+        schedulePoll() {
+          clearTimeout(this.pollTimer);
+          this.pollTimer = setTimeout(async () => {
+            const wasBusy = this.agentBusy;
+            try {
+              await this.loadAgentStatus();
+              if (this.agentBusy || wasBusy) { await Promise.all([this.loadJobs(), this.loadSession()]); }
+            } catch (e) { /* keep polling */ }
+            this.schedulePoll();
+          }, this.agentBusy ? 4000 : 30000);
+        },
+
+        async loadAgentStatus() {
+          const s = await this.api('/api/agent/status');
+          this.agent = s;
+          this.session = s.session;
+        },
+
+        statusBadge(status) {
+          return {
+            'GREEN': 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40',
+            'AMBER': 'bg-amber-500/20 text-amber-300 border border-amber-500/40',
+            'RED': 'bg-rose-500/20 text-rose-300 border border-rose-500/40',
+          }[status] || 'bg-slate-700 text-slate-300';
+        },
+
+        scanProgressText() {
+          const a = this.agent.activity || {};
+          const parts = [];
+          if (a.profile) parts.push('Profile: ' + a.profile);
+          if (a.jobs_found) parts.push(`${a.jobs_processed || 0} of ${a.jobs_found} new jobs checked`);
+          else parts.push('Searching LinkedIn…');
+          if (a.started_at) parts.push('started ' + this.fmtTime(a.started_at));
+          return parts.join(' · ');
+        },
+
+        fmtTime(iso) { return iso ? new Date(iso).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : ''; },
+        fmtDateTime(iso) {
+          if (!iso) return '';
+          const d = new Date(iso), now = new Date();
+          const sameDay = d.toDateString() === now.toDateString();
+          return sameDay ? this.fmtTime(iso) : d.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+        },
+        fmtRelative(iso) {
+          this.tick;  // re-evaluate when tick changes
+          if (!iso) return '';
+          const diffMin = Math.round((new Date(iso) - new Date()) / 60000);
+          const abs = Math.abs(diffMin);
+          const span = abs < 1 ? 'less than a minute' : abs < 60 ? `${abs}m` : `${Math.floor(abs / 60)}h ${abs % 60}m`;
+          if (abs < 1) return diffMin >= 0 ? 'any moment' : 'just now';
+          return diffMin >= 0 ? `in ${span}` : `${span} ago`;
+        },
+        fmtInterval(min) { return min % 60 === 0 ? `${min / 60}h` : (min > 60 ? `${Math.floor(min / 60)}h ${min % 60}m` : `${min}m`); },
+
+        async analyzeJob() {
+          this.analyzing = true; this.adhocError = ''; this.adhocResult = null;
+          try {
+            this.adhocResult = await this.api('/api/jobs/analyze', { method: 'POST', body: JSON.stringify({ url: this.adhocUrl.trim() }) });
+            this.adhocUrl = '';
+            await this.loadJobs();
+          } catch (e) {
+            this.adhocError = e.message;
+          } finally {
+            this.analyzing = false;
+            this.loadAgentStatus().catch(() => {});
+          }
         },
 
         saveApiKey() { localStorage.setItem('h1b_api_key', this.apiKey); this.init(); },
@@ -197,9 +358,18 @@
         },
 
         async triggerScan() {
-          this.scanning = true;
-          try { await this.api('/api/agent/run', { method: 'POST' }); }
-          finally { setTimeout(() => { this.scanning = false; this.loadJobs(); this.loadSession(); }, 2000); }
+          this.startingScan = true;
+          try {
+            await this.api('/api/agent/run', { method: 'POST' });
+            // Give the background task a moment to start, then switch to fast polling.
+            await new Promise(r => setTimeout(r, 1500));
+            await this.loadAgentStatus();
+            this.schedulePoll();
+          } catch (e) {
+            alert('Could not start scan: ' + e.message);
+          } finally {
+            this.startingScan = false;
+          }
         },
 
         async openNoVnc() {

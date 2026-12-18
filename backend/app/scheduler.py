@@ -35,6 +35,13 @@ class ScanScheduler:
             )
             logger.info("ScanScheduler rescheduled to %dm", interval_minutes)
 
+    def next_run_time(self):
+        """When the next scheduled scan fires (timezone-aware datetime), or None."""
+        if not self.scheduler.running:
+            return None
+        job = self.scheduler.get_job(self._job_id)
+        return job.next_run_time if job else None
+
     def shutdown(self) -> None:
         if self.scheduler.running:
             self.scheduler.shutdown(wait=False)

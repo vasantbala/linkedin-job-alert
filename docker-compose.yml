@@ -9,6 +9,12 @@ services:
     env_file:
       - .env
     volumes:
-      - ./data:/app/data
-      - ./browser_profile:/app/browser_profile
+      # Named volumes work with both local and remote Docker hosts
+      # (bind mounts like ./data resolve on the daemon's machine, not the client's).
+      - job_data:/app/data
+      - browser_profile:/app/browser_profile
     shm_size: "512m"
+
+volumes:
+  job_data:
+  browser_profile:
